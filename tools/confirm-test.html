@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BookEscrow 簽章測試小工具</title>
+<style>
+  body { font-family: "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif; max-width: 680px; margin: 24px auto; padding: 0 16px; color: #1f2430; }
+  h1 { font-size: 20px; } label { display: block; margin: 12px 0 4px; font-weight: 600; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: 8px; font-family: monospace; font-size: 13px; border: 1px solid #ccc; border-radius: 8px; }
+  button { margin-top: 12px; padding: 10px 16px; border: 0; border-radius: 10px; background: #2b1d5c; color: #fff; font-weight: 600; cursor: pointer; }
+  .box { background: #f4f3fb; border-radius: 10px; padding: 12px; margin-top: 16px; font-size: 14px; }
+  .err { color: #c00; } .ok { color: #070; }
+</style>
+</head>
+<body>
+<h1>📚 BookEscrow 簽章測試小工具</h1>
+<p>給合約負責人在前端完成前測試 <code>confirmDelivery()</code>：<b>用買方錢包</b>產生 EIP-712「確認收書」簽章，再貼到 Remix 由賣方送出。</p>
+<p>⚠️ 只能測 Base Sepolia 上的合約（Remix VM 的合約 MetaMask 碰不到；VM 測試請改用 <code>confirmByBuyer</code>）。</p>
+
+<label>合約地址</label>
+<input id="contract" placeholder="0x..." />
+<label>listingId（書的編號）</label>
+<input id="listingId" placeholder="1" />
+<label>有效秒數</label>
+<input id="validFor" value="300" />
+
+<button id="signBtn">連接 MetaMask（買方帳號）並簽章</button>
+
+<div class="box" id="out">結果會顯示在這裡。</div>
+
+<script type="module">
+import { ethers } from "https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.min.js";
+
+const $ = (id) => document.getElementById(id);
+const ABI = [
+  "function getListing(uint256) view returns (tuple(address seller,address buyer,uint256 price,uint256 sellerDeposit,uint256 buyerDeposit,uint256 meetupPeriod,uint256 paidAt,bytes32 isbnHash,bytes32 evidenceHash,string uri,uint8 status))",
+];
+
+$("signBtn").onclick = async () => {
+  const out = $("out");
+  try {
+    if (!window.ethereum) throw new Error("找不到 MetaMask，請用裝了 MetaMask 的 Chrome 開啟");
+    const contractAddr = $("contract").value.trim();
+    const listingId = BigInt($("listingId").value.trim());
+    if (!ethers.isAddress(contractAddr)) throw new Error("合約地址格式不正確");
+
+    const provider = new ethers.BrowserProvider(window.ethereum);
+    await provider.send("eth_requestAccounts", []);
+    const signer = await provider.getSigner();
+    const me = await signer.getAddress();
+    const { chainId } = await provider.getNetwork();
+
+    // 讀鏈上的買方，確認目前錢包就是買方
+    const c = new ethers.Contract(contractAddr, ABI, provider);
+    const l = await c.getListing(listingId);
+    if (Number(l.status) !== 1) throw new Error(`這筆交易目前不是 Paid 狀態（status = ${l.status}）`);
+    if (l.buyer.toLowerCase() !== me.toLowerCase()) throw new Error(`目前錢包 ${me} 不是這筆交易的買方 ${l.buyer}，請在 MetaMask 切到買方帳號`);
+
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + Number($("validFor").value || 300));
+
+    // 必須跟合約的 EIP712("BookEscrow", "1") 與 CONFIRM_TYPEHASH 完全一致
+    const domain = { name: "BookEscrow", version: "1", chainId, verifyingContract: contractAddr };
+    const types = { ConfirmDelivery: [
+      { name: "listingId", type: "uint256" },
+      { name: "buyer", type: "address" },
+      { name: "deadline", type: "uint256" },
+    ] };
+    const value = { listingId, buyer: me, deadline };
+
+    const signature = await signer.signTypedData(domain, types, value);
+
+    // 本機先驗一次
+    const recovered = ethers.verifyTypedData(domain, types, value, signature);
+
+    out.innerHTML = `
+      <div class="ok">✅ 簽章完成（本機驗證簽章者：${recovered}）</div>
+      <p>到 Remix，MetaMask 切到<b>賣方</b>帳號，展開 <code>confirmDelivery</code>，依序填入：</p>
+      <label>listingId</label><input readonly value="${listingId}" />
+      <label>deadline（${new Date(Number(deadline) * 1000).toLocaleTimeString()} 前有效）</label><input readonly value="${deadline}" />
+      <label>signature</label><textarea readonly rows="3">${signature}</textarea>
+      <p>給前端組員：QR Code 內容可以用 <code>${listingId}|${deadline}|${signature.slice(0, 10)}…</code> 這種格式，賣方掃碼後拆開送進 confirmDelivery。</p>`;
+  } catch (e) {
+    console.error(e);
+    out.innerHTML = `<div class="err">❌ ${e.shortMessage || e.message}</div>`;
+  }
+};
+</script>
+</body>
+</html>
